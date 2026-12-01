@@ -44,9 +44,19 @@ impl Drop for LockedFile {
     }
 }
 
+/// Result of a strictly read-only validation pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Inspection {
+    pub live_keys: usize,
+    /// Number of bytes a recovery open would discard, without modifying them.
+    pub incomplete_tail_bytes: u64,
+}
+
+type Index = BTreeMap<Vec<u8>, Entry>;
+
 pub struct Store {
     file: LockedFile,
-    index: BTreeMap<Vec<u8>, Entry>,
+    index: Index,
     end: u64,
     poisoned: bool,
 }
@@ -89,7 +99,104 @@ fn crc32(parts: &[&[u8]]) -> u32 {
     !c
 }
 
+// A validated header has already been consumed when scanning begins.
+fn scan(file: &mut File, total: u64) -> io::Result<(Index, u64)> {
+    let mut cursor = MAGIC.len() as u64;
+    let mut index = BTreeMap::new();
+    let mut body = Vec::new();
+    while cursor < total {
+        let remain = total - cursor;
+        if remain < HEAD as u64 {
+            // Reject a partial header that is inconsistent with its available fields.
+            let mut header = [0; HEAD];
+            file.read_exact(&mut header[..remain as usize])?;
+            let known = remain as usize;
+            if known >= 4 {
+                let key = u32le(&header[..4]) as usize;
+                if !(1..=MAX_KEY).contains(&key) {
+                    return Err(corrupt(cursor, "invalid key length in partial header"));
+                }
+            }
+            if known >= 8 {
+                let val = u32le(&header[4..8]) as usize;
+                if val > MAX_VALUE && val != u32::MAX as usize {
+                    return Err(corrupt(cursor, "invalid value length in partial header"));
+                }
+                let expected = crc32(&[&header[..8]]).to_le_bytes();
+                if expected[..known - 8] != header[8..known] {
+                    return Err(corrupt(cursor, "partial header checksum mismatch"));
+                }
+            }
+            break;
+        }
+        let mut header = [0; HEAD];
+        file.read_exact(&mut header)?;
+        if crc32(&[&header[..8]]) != u32le(&header[8..12]) {
+            return Err(corrupt(cursor, "header checksum mismatch"));
+        }
+        let key_len = u32le(&header[..4]) as usize;
+        let value_field = u32le(&header[4..8]);
+        let tombstone = value_field == u32::MAX;
+        let val_len = if tombstone { 0 } else { value_field as usize };
+        if !(1..=MAX_KEY).contains(&key_len) || val_len > MAX_VALUE {
+            return Err(corrupt(cursor, "invalid frame lengths"));
+        }
+        let count = key_len + val_len + 4;
+        let end = cursor + HEAD as u64;
+        if total - end < count as u64 {
+            break;
+        }
+        body.resize(count, 0);
+        file.read_exact(&mut body)?;
+        let (key_value, trailer) = body.split_at(count - 4);
+        if crc32(&[&header[..8], key_value]) != u32le(trailer) {
+            return Err(corrupt(cursor, "record checksum mismatch"));
+        }
+        let key = &key_value[..key_len];
+        if tombstone {
+            index.remove(key);
+        } else {
+            index.insert(
+                key.to_vec(),
+                Entry {
+                    offset: end + key_len as u64,
+                    len: val_len,
+                },
+            );
+        }
+        cursor = end + count as u64;
+    }
+    Ok((index, cursor))
+}
+
+fn validate_magic(file: &mut File, total: u64) -> io::Result<()> {
+    if total < MAGIC.len() as u64 {
+        return Err(corrupt(0, "incomplete store header"));
+    }
+    let mut magic = [0; 8];
+    file.read_exact(&mut magic)?;
+    if &magic != MAGIC {
+        return Err(corrupt(0, "unknown store format"));
+    }
+    Ok(())
+}
+
 impl Store {
+    /// Check an existing segment without creating, truncating, or syncing it.
+    /// A shared advisory lock excludes a cooperating open writer during the scan.
+    pub fn inspect(path: impl AsRef<Path>) -> io::Result<Inspection> {
+        let file = File::open(path)?;
+        file.try_lock_shared().map_err(io::Error::from)?;
+        let mut file = LockedFile(file);
+        let total = file.metadata()?.len();
+        validate_magic(&mut file, total)?;
+        let (index, cursor) = scan(&mut file, total)?;
+        Ok(Inspection {
+            live_keys: index.len(),
+            incomplete_tail_bytes: total - cursor,
+        })
+    }
+
     /// Opens or creates a segment and locks it until this object is dropped.
     /// An incomplete tail is repaired; corruption in a complete frame fails closed.
     pub fn open(path: impl AsRef<Path>) -> io::Result<(Self, Recovery)> {
@@ -120,80 +227,9 @@ impl Store {
             file.write_all(MAGIC)?;
             total = MAGIC.len() as u64;
         } else {
-            if total < MAGIC.len() as u64 {
-                return Err(corrupt(0, "incomplete store header"));
-            }
-            let mut magic = [0; 8];
-            file.read_exact(&mut magic)?;
-            if &magic != MAGIC {
-                return Err(corrupt(0, "unknown store format"));
-            }
+            validate_magic(&mut file, total)?;
         }
-        let mut cursor = MAGIC.len() as u64;
-        let mut index = BTreeMap::new();
-        let mut body = Vec::new();
-        while cursor < total {
-            let remain = total - cursor;
-            if remain < HEAD as u64 {
-                // Reject a partial header that is inconsistent with its available fields.
-                let mut header = [0; HEAD];
-                file.read_exact(&mut header[..remain as usize])?;
-                let known = remain as usize;
-                if known >= 4 {
-                    let key = u32le(&header[..4]) as usize;
-                    if !(1..=MAX_KEY).contains(&key) {
-                        return Err(corrupt(cursor, "invalid key length in partial header"));
-                    }
-                }
-                if known >= 8 {
-                    let val = u32le(&header[4..8]) as usize;
-                    if val > MAX_VALUE && val != u32::MAX as usize {
-                        return Err(corrupt(cursor, "invalid value length in partial header"));
-                    }
-                    let expected = crc32(&[&header[..8]]).to_le_bytes();
-                    if expected[..known - 8] != header[8..known] {
-                        return Err(corrupt(cursor, "partial header checksum mismatch"));
-                    }
-                }
-                break;
-            }
-            let mut header = [0; HEAD];
-            file.read_exact(&mut header)?;
-            if crc32(&[&header[..8]]) != u32le(&header[8..12]) {
-                return Err(corrupt(cursor, "header checksum mismatch"));
-            }
-            let key_len = u32le(&header[..4]) as usize;
-            let value_field = u32le(&header[4..8]);
-            let tombstone = value_field == u32::MAX;
-            let val_len = if tombstone { 0 } else { value_field as usize };
-            if !(1..=MAX_KEY).contains(&key_len) || val_len > MAX_VALUE {
-                return Err(corrupt(cursor, "invalid frame lengths"));
-            }
-            let count = key_len + val_len + 4;
-            let end = cursor + HEAD as u64;
-            if total - end < count as u64 {
-                break;
-            }
-            body.resize(count, 0);
-            file.read_exact(&mut body)?;
-            let (key_value, trailer) = body.split_at(count - 4);
-            if crc32(&[&header[..8], key_value]) != u32le(trailer) {
-                return Err(corrupt(cursor, "record checksum mismatch"));
-            }
-            let key = &key_value[..key_len];
-            if tombstone {
-                index.remove(key);
-            } else {
-                index.insert(
-                    key.to_vec(),
-                    Entry {
-                        offset: end + key_len as u64,
-                        len: val_len,
-                    },
-                );
-            }
-            cursor = end + count as u64;
-        }
+        let (index, cursor) = scan(&mut file, total)?;
         let truncated_bytes = total - cursor;
         if truncated_bytes != 0 {
             file.set_len(cursor)?;

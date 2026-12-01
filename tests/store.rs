@@ -177,3 +177,45 @@ fn verify_nonexistent_segment_does_not_create_one() {
     assert_eq!(output.status.code(), Some(1));
     assert!(!file.exists());
 }
+
+#[test]
+fn inspect_reports_tail_without_changing_file() {
+    let dir = Scratch::new();
+    let file = dir.file();
+    assert_eq!(
+        Store::inspect(&file).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert!(!file.exists());
+    {
+        let (mut store, _) = Store::open(&file).unwrap();
+        store.put(b"status", b"ready").unwrap();
+        assert!(Store::inspect(&file).is_err(), "must not overlap a writer");
+        store.put(b"status", b"pending").unwrap();
+    }
+    let mut data = fs::read(&file).unwrap();
+    data.truncate(data.len() - 3);
+    fs::write(&file, &data).unwrap();
+
+    let stats = Store::inspect(&file).unwrap();
+    assert_eq!(stats.live_keys, 1);
+    assert!(stats.incomplete_tail_bytes > 0);
+    let output = Command::new(env!("CARGO_BIN_EXE_segment-store"))
+        .arg(&file)
+        .arg("inspect")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "1 live keys; {} incomplete tail bytes (unchanged)\n",
+            stats.incomplete_tail_bytes
+        )
+    );
+    assert_eq!(fs::read(&file).unwrap(), data);
+
+    let (mut repaired, recovery) = Store::open_existing(&file).unwrap();
+    assert_eq!(recovery.truncated_bytes, stats.incomplete_tail_bytes);
+    assert_eq!(repaired.get(b"status").unwrap().unwrap(), b"ready");
+}
