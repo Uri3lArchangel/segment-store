@@ -10,11 +10,12 @@ Requires Rust 1.89+ and a Linux local filesystem:
 cargo test
 cargo run -- /tmp/demo-segment.seg put status ready
 cargo run -- /tmp/demo-segment.seg get status
+cargo run -- /tmp/demo-segment.seg inspect
 cargo run -- /tmp/demo-segment.seg verify
 cargo run -- /tmp/demo-segment.seg delete status
 ```
 
-`get` prints the raw value without a newline and exits 2 for a missing key. `verify` opens, validates, and **repairs** a partial tail; inspect a copy if you need forensic preservation. An exclusive advisory lock prevents cooperating processes from opening the same file concurrently. Do not edit, replace or unlink the file independently while a writer is running.
+`get` prints the raw value without a newline and exits 2 for a missing key. `verify` opens, validates, and **repairs** a partial tail. Use `inspect` to report live keys and leftover tail bytes without modifying the existing file. It takes a shared lock and fails if a cooperating writer holds the segment. An exclusive advisory lock prevents cooperating processes from opening the same file concurrently. Do not edit, replace or unlink the file independently while a writer is running.
 
 ## Demonstrate tail recovery
 

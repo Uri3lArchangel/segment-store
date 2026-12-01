@@ -11,8 +11,16 @@ fn run() -> io::Result<bool> {
         return Err(usage());
     };
     match (command, a.len()) {
-        ("put", 4) | ("get", 3) | ("delete", 3) | ("verify", 2) => (),
+        ("put", 4) | ("get", 3) | ("delete", 3) | ("verify", 2) | ("inspect", 2) => (),
         _ => return Err(usage()),
+    }
+    if command == "inspect" {
+        let inspection = Store::inspect(path)?;
+        println!(
+            "{} live keys; {} incomplete tail bytes (unchanged)",
+            inspection.live_keys, inspection.incomplete_tail_bytes
+        );
+        return Ok(true);
     }
     let (mut store, recovery) = if command == "put" {
         Store::open(path)?
@@ -46,7 +54,7 @@ fn run() -> io::Result<bool> {
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: segment-store FILE {put KEY VALUE|get KEY|delete KEY|verify}",
+        "usage: segment-store FILE {put KEY VALUE|get KEY|delete KEY|verify|inspect}",
     )
 }
 fn main() -> ExitCode {
